@@ -16,11 +16,12 @@ from PIL import Image, ImageTk
 
 import theme as T
 from player_core import VideoEngine
-from thumbnail_strip import HoverPreview, ThumbnailCache
+from thumbnail_strip import HoverPreview, ThumbnailCache, VideoTimeline
 
 MAX_DURATION_SECONDS = 10.0
 MAX_OUTPUT_FRAMES = 150
 MAX_SIDE_PIXELS = 640
+
 
 class GifExporter(ctk.CTkFrame):
     VIDEO_TYPES = [
@@ -30,15 +31,13 @@ class GifExporter(ctk.CTkFrame):
 
     def __init__(self, master, on_status=None, **kwargs):
         super().__init__(master, fg_color=T.BG, corner_radius=0, **kwargs)
-        
+
         self.on_status = on_status or (lambda _text: None)
-        
-        # 1. Crear carpeta exclusiva de GIFs de forma segura
+
         project_dir = Path(__file__).resolve().parent
         self.output_dir = str(project_dir / "gifs")
         os.makedirs(self.output_dir, exist_ok=True)
-        
-        # 2. Restaurar tus variables originales intactas
+
         self._events = queue.Queue()
         self._cancel = threading.Event()
         self._worker = None
@@ -46,6 +45,7 @@ class GifExporter(ctk.CTkFrame):
         self._video_path = ""
 
         self.preview_engine = VideoEngine()
+        self.thumb_cache = ThumbnailCache(num_slots=150)
         self._last_version = 0
         self._photo = None
         self._image_item = None
@@ -54,20 +54,21 @@ class GifExporter(ctk.CTkFrame):
         self._was_playing_before_drag = False
         self._playing_state = False
 
-        # --- SISTEMA ASÍNCRONO DE MINIATURAS ---
-        self.thumb_cap = None
-        self._thumb_path = None
-        self._latest_hover_frame = None
-        self._hover_event = threading.Event()
-        self.thumb_cache = ThumbnailCache(num_slots=100)
-
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
         header = ctk.CTkFrame(self, fg_color=T.PANEL, corner_radius=12)
         header.grid(row=0, column=0, sticky="ew", padx=22, pady=(22, 12))
-        ctk.CTkLabel(header, text="🎞️ Crear GIF animado", font=ctk.CTkFont(size=22, weight="bold"), text_color=T.TEXT).pack(anchor="w", padx=20, pady=(16, 4))
-        ctk.CTkLabel(header, text="Visualiza el vídeo, elige el fragmento en la línea de tiempo y expórtalo como GIF.", text_color=T.MUTED, justify="left", wraplength=950).pack(anchor="w", padx=20, pady=(0, 16))
+        ctk.CTkLabel(
+            header, text="🎞️ Crear GIF animado", font=ctk.CTkFont(size=22, weight="bold"), text_color=T.TEXT
+        ).pack(anchor="w", padx=20, pady=(16, 4))
+        ctk.CTkLabel(
+            header,
+            text="Visualiza el vídeo, elige el fragmento en la línea de tiempo y expórtalo como GIF.",
+            text_color=T.MUTED,
+            justify="left",
+            wraplength=950,
+        ).pack(anchor="w", padx=20, pady=(0, 16))
 
         body = ctk.CTkFrame(self, fg_color="transparent")
         body.grid(row=1, column=0, sticky="nsew", padx=22, pady=(0, 22))
@@ -80,70 +81,115 @@ class GifExporter(ctk.CTkFrame):
         viewer.grid_columnconfigure(0, weight=1)
         viewer.grid_rowconfigure(1, weight=1)
 
-        ctk.CTkLabel(viewer, text="Vista previa", font=ctk.CTkFont(size=16, weight="bold"), text_color=T.TEXT).grid(row=0, column=0, sticky="w", padx=18, pady=(16, 8))
+        ctk.CTkLabel(
+            viewer, text="Vista previa", font=ctk.CTkFont(size=16, weight="bold"), text_color=T.TEXT
+        ).grid(row=0, column=0, sticky="w", padx=18, pady=(16, 8))
 
         self.preview_canvas = tk.Canvas(viewer, bg=T.VIEWER_BG, highlightthickness=0, cursor="hand2")
         self.preview_canvas.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 8))
-        self._placeholder = self.preview_canvas.create_text(10, 10, text="Ningún vídeo cargado\n\nPulsa «Elegir vídeo…» para empezar", fill=T.MUTED, font=("Segoe UI", 12), justify="center")
+        self._placeholder = self.preview_canvas.create_text(
+            10,
+            10,
+            text="Ningún vídeo cargado\n\nPulsa «Elegir vídeo…» para empezar",
+            fill=T.MUTED,
+            font=("Segoe UI", 12),
+            justify="center",
+        )
         self.preview_canvas.bind("<Configure>", self._on_preview_resize)
         self.preview_canvas.bind("<Button-1>", lambda e: self._toggle_preview())
 
-        self.timeline = ctk.CTkSlider(viewer, from_=0, to=1, number_of_steps=1, progress_color="#A855F7", button_color="#C084FC", button_hover_color="#E9D5FF", command=self._on_timeline)
-        self.timeline.grid(row=2, column=0, sticky="ew", padx=18, pady=(4, 0))
-        self.timeline.set(0)
-        self.timeline.bind("<ButtonPress-1>", self._timeline_press)
-        self.timeline.bind("<ButtonRelease-1>", self._timeline_release)
+        self.timeline = VideoTimeline(
+            viewer,
+            on_seek=self._on_timeline,
+            on_drag_start=self._timeline_press,
+            on_drag_end=self._timeline_release,
+            on_range_change=self._on_timeline_range_change,
+            height=34,
+        )
+        self.timeline.configure(bg=T.PANEL)
+        self.timeline.grid(row=2, column=0, sticky="ew", padx=16, pady=(4, 0))
 
-        # --- THUMBNAIL FLOTANTE INTEGRADO ---
         self.hover_preview = HoverPreview(viewer, self.timeline, self.thumb_cache)
         self.timeline.bind(
             "<Motion>",
             lambda ev: self.hover_preview.update_hover(ev, self.preview_engine.total_frames, self.preview_engine.fps)
-            if self.preview_engine.loaded else None,
+            if self.preview_engine.loaded
+            else None,
             add="+",
         )
-        self.hover_lbl_img = ctk.CTkLabel(self.hover_preview, text="Cargando...", width=160, height=90, text_color=T.MUTED)
-        self.hover_lbl_img.pack(padx=5, pady=(5, 0))
-        self.hover_lbl_time = ctk.CTkLabel(self.hover_preview, text="00:00", font=ctk.CTkFont(size=11, weight="bold"))
-        self.hover_lbl_time.pack(pady=(0, 5))
-        
-        self.timeline.bind("<Enter>", lambda e: self.hover_preview.lift()) 
-        self.timeline.bind("<Leave>", lambda e: self.hover_preview.place_forget())
-        self.timeline.bind("<Motion>", self._on_slider_hover)
 
         transport = ctk.CTkFrame(viewer, fg_color="transparent")
         transport.grid(row=3, column=0, sticky="ew", padx=16, pady=(5, 0))
         transport.grid_columnconfigure(3, weight=1)
 
-        self.step_back_button = ctk.CTkButton(transport, text="◀|", width=42, fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=lambda: self._step_preview(-1))
+        self.step_back_button = ctk.CTkButton(
+            transport, text="◀|", width=42, fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=lambda: self._step_preview(-1)
+        )
         self.step_back_button.grid(row=0, column=0, padx=(0, 4))
-        self.play_button = ctk.CTkButton(transport, text="▶", width=52, fg_color=T.ACCENT, hover_color=T.ACCENT_HOVER, command=self._toggle_preview)
+        self.play_button = ctk.CTkButton(
+            transport, text="▶", width=52, fg_color=T.ACCENT, hover_color=T.ACCENT_HOVER, command=self._toggle_preview
+        )
         self.play_button.grid(row=0, column=1, padx=4)
-        self.step_forward_button = ctk.CTkButton(transport, text="|▶", width=42, fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=lambda: self._step_preview(1))
+        self.step_forward_button = ctk.CTkButton(
+            transport, text="|▶", width=42, fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=lambda: self._step_preview(1)
+        )
         self.step_forward_button.grid(row=0, column=2, padx=4)
 
-        self.time_label = ctk.CTkLabel(transport, text="00:00.00 / 00:00.00", font=ctk.CTkFont(size=12, weight="bold"), text_color=T.TEXT_DIM, anchor="e")
+        self.time_label = ctk.CTkLabel(
+            transport,
+            text="00:00.00 / 00:00.00",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=T.TEXT_DIM,
+            anchor="e",
+        )
         self.time_label.grid(row=0, column=3, sticky="e", padx=(8, 0))
 
-        self.metadata_label = ctk.CTkLabel(viewer, text="Abre un vídeo para ver su resolución, FPS y duración.", text_color=T.MUTED, anchor="w", justify="left", wraplength=700)
+        self.metadata_label = ctk.CTkLabel(
+            viewer,
+            text="Abre un vídeo para ver su resolución, FPS y duración.",
+            text_color=T.MUTED,
+            anchor="w",
+            justify="left",
+            wraplength=700,
+        )
         self.metadata_label.grid(row=4, column=0, sticky="ew", padx=18, pady=(6, 8))
 
         marker_row = ctk.CTkFrame(viewer, fg_color="transparent")
         marker_row.grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 16))
         marker_row.grid_columnconfigure((0, 1), weight=1)
-        ctk.CTkButton(marker_row, text="◀ Usar posición como inicio", fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=self._mark_start).grid(row=0, column=0, sticky="ew", padx=(0, 5))
-        ctk.CTkButton(marker_row, text="Usar posición como fin ▶", fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=self._mark_end).grid(row=0, column=1, sticky="ew", padx=(5, 0))
+        ctk.CTkButton(
+            marker_row,
+            text="◀ Usar posición como inicio",
+            fg_color=T.SOFT,
+            hover_color=T.SOFT_HOVER,
+            command=self._mark_start,
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 5))
+        ctk.CTkButton(
+            marker_row,
+            text="Usar posición como fin ▶",
+            fg_color=T.SOFT,
+            hover_color=T.SOFT_HOVER,
+            command=self._mark_end,
+        ).grid(row=0, column=1, sticky="ew", padx=(5, 0))
 
         settings = ctk.CTkScrollableFrame(body, fg_color=T.PANEL, corner_radius=12)
         settings.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
 
-        ctk.CTkLabel(settings, text="1. Vídeo de origen", font=ctk.CTkFont(size=16, weight="bold"), text_color=T.TEXT).pack(anchor="w", padx=18, pady=(18, 8))
-        self.path_label = ctk.CTkLabel(settings, text="Ningún vídeo seleccionado", text_color=T.MUTED, anchor="w", justify="left", wraplength=320)
+        ctk.CTkLabel(
+            settings, text="1. Vídeo de origen", font=ctk.CTkFont(size=16, weight="bold"), text_color=T.TEXT
+        ).pack(anchor="w", padx=18, pady=(18, 8))
+        self.path_label = ctk.CTkLabel(
+            settings, text="Ningún vídeo seleccionado", text_color=T.MUTED, anchor="w", justify="left", wraplength=320
+        )
         self.path_label.pack(fill="x", padx=18, pady=(0, 7))
-        self.choose_button = ctk.CTkButton(settings, text="Elegir vídeo…", fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=self._choose_video)
+        self.choose_button = ctk.CTkButton(
+            settings, text="Elegir vídeo…", fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=self._choose_video
+        )
         self.choose_button.pack(fill="x", padx=18)
 
-        ctk.CTkLabel(settings, text="2. Intervalo (segundos)", font=ctk.CTkFont(size=16, weight="bold"), text_color=T.TEXT).pack(anchor="w", padx=18, pady=(22, 8))
+        ctk.CTkLabel(
+            settings, text="2. Intervalo (segundos)", font=ctk.CTkFont(size=16, weight="bold"), text_color=T.TEXT
+        ).pack(anchor="w", padx=18, pady=(22, 8))
 
         self.start_var = tk.StringVar(value="0")
         self.end_var = tk.StringVar(value="3")
@@ -152,125 +198,165 @@ class GifExporter(ctk.CTkFrame):
         time_options.grid_columnconfigure((0, 1), weight=1)
 
         ctk.CTkLabel(time_options, text="Inicio", text_color=T.TEXT_DIM).grid(row=0, column=0, sticky="w", pady=(0, 4))
-        ctk.CTkLabel(time_options, text="Fin", text_color=T.TEXT_DIM).grid(row=0, column=1, sticky="w", padx=(8, 0), pady=(0, 4))
-        self.start_entry = ctk.CTkEntry(time_options, textvariable=self.start_var, fg_color=T.SOFT, border_color=T.ACCENT, placeholder_text="0.0")
+        ctk.CTkLabel(time_options, text="Fin", text_color=T.TEXT_DIM).grid(
+            row=0, column=1, sticky="w", padx=(8, 0), pady=(0, 4)
+        )
+        self.start_entry = ctk.CTkEntry(
+            time_options, textvariable=self.start_var, fg_color=T.SOFT, border_color=T.ACCENT, placeholder_text="0.0"
+        )
         self.start_entry.grid(row=1, column=0, sticky="ew", padx=(0, 4))
-        self.end_entry = ctk.CTkEntry(time_options, textvariable=self.end_var, fg_color=T.SOFT, border_color=T.ACCENT, placeholder_text="3.0")
+        self.end_entry = ctk.CTkEntry(
+            time_options, textvariable=self.end_var, fg_color=T.SOFT, border_color=T.ACCENT, placeholder_text="3.0"
+        )
         self.end_entry.grid(row=1, column=1, sticky="ew", padx=(4, 0))
 
         seek_row = ctk.CTkFrame(settings, fg_color="transparent")
         seek_row.pack(fill="x", padx=18, pady=(8, 0))
-        ctk.CTkButton(seek_row, text="Ir al inicio", fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=lambda: self._seek_entry(self.start_var)).pack(side="left", fill="x", expand=True, padx=(0, 4))
-        ctk.CTkButton(seek_row, text="Ir al fin", fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=lambda: self._seek_entry(self.end_var)).pack(side="left", fill="x", expand=True, padx=(4, 0))
+        ctk.CTkButton(
+            seek_row,
+            text="Ir al inicio",
+            fg_color=T.SOFT,
+            hover_color=T.SOFT_HOVER,
+            command=lambda: self._seek_entry(self.start_var),
+        ).pack(side="left", fill="x", expand=True, padx=(0, 4))
+        ctk.CTkButton(
+            seek_row,
+            text="Ir al fin",
+            fg_color=T.SOFT,
+            hover_color=T.SOFT_HOVER,
+            command=lambda: self._seek_entry(self.end_var),
+        ).pack(side="left", fill="x", expand=True, padx=(4, 0))
 
-        ctk.CTkLabel(settings, text="3. Tamaño y fluidez", font=ctk.CTkFont(size=16, weight="bold"), text_color=T.TEXT).pack(anchor="w", padx=18, pady=(22, 8))
+        ctk.CTkLabel(
+            settings, text="3. Tamaño y fluidez", font=ctk.CTkFont(size=16, weight="bold"), text_color=T.TEXT
+        ).pack(anchor="w", padx=18, pady=(22, 8))
 
         options = ctk.CTkFrame(settings, fg_color="transparent")
         options.pack(fill="x", padx=18)
         options.grid_columnconfigure((0, 1), weight=1)
         ctk.CTkLabel(options, text="Lado mayor", text_color=T.TEXT_DIM).grid(row=0, column=0, sticky="w", pady=(0, 5))
-        ctk.CTkLabel(options, text="FPS", text_color=T.TEXT_DIM).grid(row=0, column=1, sticky="w", padx=(8, 0), pady=(0, 5))
+        ctk.CTkLabel(options, text="FPS", text_color=T.TEXT_DIM).grid(
+            row=0, column=1, sticky="w", padx=(8, 0), pady=(0, 5)
+        )
         self.size_var = tk.StringVar(value="480")
         self.fps_var = tk.StringVar(value="12")
-        self.size_menu = ctk.CTkOptionMenu(options, values=["320", "480", "640"], variable=self.size_var, fg_color=T.SOFT, button_color=T.ACCENT, button_hover_color=T.ACCENT_HOVER)
+        self.size_menu = ctk.CTkOptionMenu(
+            options,
+            values=["320", "480", "640"],
+            variable=self.size_var,
+            fg_color=T.SOFT,
+            button_color=T.ACCENT,
+            button_hover_color=T.ACCENT_HOVER,
+        )
         self.size_menu.grid(row=1, column=0, sticky="ew", padx=(0, 4))
-        self.fps_menu = ctk.CTkOptionMenu(options, values=["8", "10", "12", "15"], variable=self.fps_var, fg_color=T.SOFT, button_color=T.ACCENT, button_hover_color=T.ACCENT_HOVER)
+        self.fps_menu = ctk.CTkOptionMenu(
+            options,
+            values=["8", "10", "12", "15"],
+            variable=self.fps_var,
+            fg_color=T.SOFT,
+            button_color=T.ACCENT,
+            button_hover_color=T.ACCENT_HOVER,
+        )
         self.fps_menu.grid(row=1, column=1, sticky="ew", padx=(4, 0))
 
         self.dither_var = tk.BooleanVar(value=True)
-        ctk.CTkCheckBox(settings, text="Suavizar degradados (dithering)", variable=self.dither_var, fg_color=T.ACCENT, hover_color=T.ACCENT_HOVER, text_color=T.TEXT).pack(anchor="w", padx=18, pady=(18, 8))
+        ctk.CTkCheckBox(
+            settings,
+            text="Suavizar degradados (dithering)",
+            variable=self.dither_var,
+            fg_color=T.ACCENT,
+            hover_color=T.ACCENT_HOVER,
+            text_color=T.TEXT,
+        ).pack(anchor="w", padx=18, pady=(18, 8))
 
-        ctk.CTkLabel(settings, text=(f"GIF está limitado a 256 colores. Duración máxima: {MAX_DURATION_SECONDS:g}s."), text_color=T.MUTED, justify="left", anchor="w", wraplength=330).pack(fill="x", padx=18, pady=(8, 14))
+        ctk.CTkLabel(
+            settings,
+            text=f"GIF está limitado a 256 colores. Duración máxima: {MAX_DURATION_SECONDS:g}s.",
+            text_color=T.MUTED,
+            justify="left",
+            anchor="w",
+            wraplength=330,
+        ).pack(fill="x", padx=18, pady=(8, 14))
 
         self.progress = ctk.CTkProgressBar(settings, progress_color=T.ACCENT, fg_color=T.SOFT)
         self.progress.pack(fill="x", padx=18, pady=(0, 8))
         self.progress.set(0)
-        self.progress_label = ctk.CTkLabel(settings, text="Carga un vídeo y elige el fragmento visualmente.", text_color=T.MUTED, justify="left", anchor="w", wraplength=330)
+        self.progress_label = ctk.CTkLabel(
+            settings,
+            text="Carga un vídeo y elige el fragmento visualmente.",
+            text_color=T.MUTED,
+            justify="left",
+            anchor="w",
+            wraplength=330,
+        )
         self.progress_label.pack(fill="x", padx=18, pady=(0, 12))
 
         button_row = ctk.CTkFrame(settings, fg_color="transparent")
         button_row.pack(fill="x", padx=18, pady=(0, 18))
-        self.export_button = ctk.CTkButton(button_row, text="Crear GIF…", fg_color=T.ACCENT, hover_color=T.ACCENT_HOVER, command=self._start_export)
+        self.export_button = ctk.CTkButton(
+            button_row, text="Crear GIF…", fg_color=T.ACCENT, hover_color=T.ACCENT_HOVER, command=self._start_export
+        )
         self.export_button.pack(side="left", fill="x", expand=True, padx=(0, 5))
-        self.cancel_button = ctk.CTkButton(button_row, text="Cancelar", width=95, fg_color=T.RED, hover_color="#991B1B", command=self._request_cancel, state="disabled")
+        self.cancel_button = ctk.CTkButton(
+            button_row,
+            text="Cancelar",
+            width=95,
+            fg_color=T.RED,
+            hover_color="#991B1B",
+            command=self._request_cancel,
+            state="disabled",
+        )
         self.cancel_button.pack(side="right", padx=(5, 0))
 
         self.after(16, self._tick_preview)
         self.after(100, self._poll_events)
 
-    # ---------------------------------------------------------------- NUEVO: Recibir desde reproductor
     def load_clip(self, path: str, mark_a: float, mark_b: float):
-        """Carga automáticamente el video y los tiempos marcados en el reproductor principal."""
+        """Carga automáticamente el vídeo y los tiempos marcados en el reproductor principal."""
         self._load_preview_video(path)
-        
         self.start_var.set(self._format_seconds(mark_a))
         self.end_var.set(self._format_seconds(mark_b))
-        
+        self.timeline.set_range_seconds(mark_a, mark_b)
         if self.preview_engine.loaded:
             self.preview_engine.seek(int(round(mark_a * self.preview_engine.fps)))
 
-    # ---------------------------------------------------------------- Hilo Miniaturas
-    def _thumb_worker(self):
-        thumb_cap = None
-        current_path = None
-        while True:
-            self._hover_event.wait()
-            self._hover_event.clear()
-            
-            path = getattr(self, '_thumb_path', None)
-            if path != current_path:
-                if thumb_cap: thumb_cap.release()
-                thumb_cap = cv2.VideoCapture(path) if path else None
-                current_path = path
-                
-            frame_idx = getattr(self, '_latest_hover_frame', None)
-            if thumb_cap and thumb_cap.isOpened() and frame_idx is not None:
-                thumb_cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-                ret, frame = thumb_cap.read()
-                if ret:
-                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    img = Image.fromarray(frame).resize((160, 90), Image.NEAREST)
-                    self.after(0, lambda i=img: self._update_hover_image(i))
-
-    def _update_hover_image(self, pil_img):
-        self._thumb_ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(160, 90))
-        self.hover_lbl_img.configure(image=self._thumb_ctk_img, text="")
-
-    # ---------------------------------------------------------------- vídeo / vista previa
     def _choose_video(self):
         path = filedialog.askopenfilename(title="Seleccionar vídeo", filetypes=self.VIDEO_TYPES)
         if path:
             self._load_preview_video(path)
 
     def _load_preview_video(self, path: str):
-        self.thumb_cache.load_video(path, self.preview_engine.total_frames)
-        self._hover_event.set()
-        if self.thumb_cap:
-            self.thumb_cap.release()
-        self.thumb_cap = cv2.VideoCapture(path)
-
         try:
             self.preview_engine.load(path)
         except Exception as exc:
             messagebox.showerror("No se pudo abrir el vídeo", str(exc), parent=self)
             return
 
+        engine = self.preview_engine
+        self.thumb_cache.load_video(path, engine.total_frames, engine.fps)
+        self.timeline.configure_video(engine.total_frames, engine.fps)
+
         self._video_path = path
         self._last_version = 0
         self._playing_state = False
         self.play_button.configure(text="▶")
         self.path_label.configure(text=os.path.basename(path), text_color=T.TEXT)
-        engine = self.preview_engine
+
         duration = engine.total_frames / max(engine.fps, 0.001)
+        end_default = min(3.0, duration)
         self.start_var.set("0")
-        self.end_var.set(self._format_seconds(min(3.0, duration)))
-        self.timeline.configure(from_=0, to=max(1, engine.total_frames - 1), number_of_steps=max(1, engine.total_frames - 1))
-        self.timeline.set(0)
+        self.end_var.set(self._format_seconds(end_default))
+        self.timeline.set_range_seconds(0.0, end_default)
+
         self.preview_canvas.itemconfigure(self._placeholder, state="hidden")
-        self.metadata_label.configure(text=f"{engine.width}×{engine.height} · {engine.fps:.3f} FPS · {engine.codec} · {self._format_seconds(duration)} s · {engine.total_frames} frames")
-        self.preview_engine.set_target_size(max(64, self.preview_canvas.winfo_width()), max(64, self.preview_canvas.winfo_height()))
+        self.metadata_label.configure(
+            text=f"{engine.width}×{engine.height} · {engine.fps:.3f} FPS · {engine.codec} · {self._format_seconds(duration)} s · {engine.total_frames} frames"
+        )
+        self.preview_engine.set_target_size(
+            max(64, self.preview_canvas.winfo_width()), max(64, self.preview_canvas.winfo_height())
+        )
         self.preview_engine.seek(0)
-        self.progress_label.configure(text="Vídeo cargado. Reproduce o arrastra la línea de tiempo y marca inicio y fin.")
+        self.progress_label.configure(text="Vídeo cargado. Arrastra la barra o los tiradores verdes A y B.")
         self.on_status(f" • Vídeo para GIF: {os.path.basename(path)}")
 
     def _on_preview_resize(self, _event=None):
@@ -289,7 +375,9 @@ class GifExporter(ctk.CTkFrame):
     def _apply_preview_size(self):
         self._resize_job = None
         if self.preview_engine.loaded:
-            self.preview_engine.set_target_size(max(64, self.preview_canvas.winfo_width()), max(64, self.preview_canvas.winfo_height()))
+            self.preview_engine.set_target_size(
+                max(64, self.preview_canvas.winfo_width()), max(64, self.preview_canvas.winfo_height())
+            )
 
     def _tick_preview(self):
         if self._closed:
@@ -308,10 +396,12 @@ class GifExporter(ctk.CTkFrame):
                     else:
                         self.preview_canvas.itemconfigure(self._image_item, image=self._photo)
                         self.preview_canvas.coords(self._image_item, cx, cy)
-                    
-                    self.time_label.configure(text=f"{self._format_seconds(frame_idx / self.preview_engine.fps)} / {self._format_seconds(self.preview_engine.total_frames / self.preview_engine.fps)}")
+
+                    self.time_label.configure(
+                        text=f"{self._format_seconds(frame_idx / self.preview_engine.fps)} / {self._format_seconds(self.preview_engine.total_frames / self.preview_engine.fps)}"
+                    )
                     if not self._dragging_timeline:
-                        self.timeline.set(frame_idx)
+                        self.timeline.set_frame(frame_idx)
 
                 playing = self.preview_engine.playing
                 if playing != self._playing_state:
@@ -322,12 +412,11 @@ class GifExporter(ctk.CTkFrame):
         self.after(16, self._tick_preview)
 
     def _on_timeline(self, value):
-        if self._dragging_timeline:
-            val = int(round(float(value)))
-            self.time_label.configure(text=f"{self._format_seconds(val / self.preview_engine.fps)} / {self._format_seconds(self.preview_engine.total_frames / self.preview_engine.fps)}")
-            if getattr(self, '_debounce_timer', None):
-                self.after_cancel(self._debounce_timer)
-            self.preview_engine.seek(val, fast=True)
+        val = int(round(float(value)))
+        self.time_label.configure(
+            text=f"{self._format_seconds(val / self.preview_engine.fps)} / {self._format_seconds(self.preview_engine.total_frames / self.preview_engine.fps)}"
+        )
+        self.preview_engine.seek(val, fast=True)
 
     def _timeline_press(self, _event=None):
         self._dragging_timeline = True
@@ -336,31 +425,16 @@ class GifExporter(ctk.CTkFrame):
 
     def _timeline_release(self, _event=None):
         if self.preview_engine.loaded:
-            self.preview_engine.seek(int(round(self.timeline.get())))
+            self.preview_engine.seek(int(round(self.timeline.get())), fast=False)
         self._dragging_timeline = False
         if self._was_playing_before_drag:
             self.preview_engine.play()
 
-    def _on_slider_hover(self, event):
-        if not self.preview_engine.loaded or getattr(self, 'thumb_cap', None) is None:
-            return
-            
-        sw = self.timeline.winfo_width()
-        x_in_slider = max(0, min(event.x, sw))
-        percent = x_in_slider / sw
-        
-        target_frame = int(percent * self.preview_engine.total_frames)
-        secs = target_frame / self.preview_engine.fps
-        self.hover_lbl_time.configure(text=T.fmt_time(secs))
-        
-        rel_x = self.timeline.winfo_rootx() - self.winfo_rootx() + x_in_slider - 85
-        rel_y = self.timeline.winfo_rooty() - self.winfo_rooty() - 130
-        
-        self.hover_preview.place(x=rel_x, y=rel_y)
-        self.hover_preview.lift()
-        
-        self._latest_hover_frame = target_frame
-        self._hover_event.set()
+    def _on_timeline_range_change(self, mark_a, mark_b):
+        if mark_a is not None:
+            self.start_var.set(self._format_seconds(mark_a))
+        if mark_b is not None:
+            self.end_var.set(self._format_seconds(mark_b))
 
     def _toggle_preview(self):
         if self.preview_engine.loaded:
@@ -371,30 +445,44 @@ class GifExporter(ctk.CTkFrame):
             self.preview_engine.step(delta)
 
     def _current_seconds(self) -> float:
-        if not self.preview_engine.loaded: return 0.0
+        if not self.preview_engine.loaded:
+            return 0.0
         return self.preview_engine.current_index / max(self.preview_engine.fps, 0.001)
+
+    def _sync_range_to_timeline(self):
+        try:
+            a = float(self.start_var.get().strip().replace(",", "."))
+            b = float(self.end_var.get().strip().replace(",", "."))
+            self.timeline.set_range_seconds(a, b)
+        except ValueError:
+            pass
 
     def _mark_start(self):
         if self.preview_engine.loaded:
             self.start_var.set(self._format_seconds(self._current_seconds()))
+            self._sync_range_to_timeline()
             self.progress_label.configure(text="Inicio marcado desde la posición actual.")
 
     def _mark_end(self):
         if self.preview_engine.loaded:
             self.end_var.set(self._format_seconds(self._current_seconds()))
+            self._sync_range_to_timeline()
             self.progress_label.configure(text="Fin marcado desde la posición actual.")
 
     def _seek_entry(self, variable):
-        if not self.preview_engine.loaded: return
+        if not self.preview_engine.loaded:
+            return
         try:
             seconds = float(variable.get().strip().replace(",", "."))
         except ValueError:
             messagebox.showerror("Tiempo no válido", "Introduce un tiempo válido en segundos.", parent=self)
             return
-        if not math.isfinite(seconds): return
+        if not math.isfinite(seconds):
+            return
         seconds = max(0.0, min(seconds, self.preview_engine.total_frames / self.preview_engine.fps))
         self.preview_engine.pause()
         self.preview_engine.seek(round(seconds * self.preview_engine.fps))
+        self._sync_range_to_timeline()
 
     @staticmethod
     def _format_seconds(seconds: float) -> str:
@@ -409,7 +497,8 @@ class GifExporter(ctk.CTkFrame):
 
     # ---------------------------------------------------------------- exportación
     def _start_export(self):
-        if self._worker and self._worker.is_alive(): return
+        if self._worker and self._worker.is_alive():
+            return
         if not self._video_path or not os.path.isfile(self._video_path):
             messagebox.showwarning("Falta el vídeo", "Selecciona primero un archivo de vídeo.", parent=self)
             return
@@ -421,10 +510,16 @@ class GifExporter(ctk.CTkFrame):
             return
 
         if not math.isfinite(start_s) or not math.isfinite(end_s) or start_s < 0 or end_s <= start_s:
-            messagebox.showerror("Intervalo no válido", "El fin debe ser mayor que el inicio y ambos deben ser válidos.", parent=self)
+            messagebox.showerror(
+                "Intervalo no válido", "El fin debe ser mayor que el inicio y ambos deben ser válidos.", parent=self
+            )
             return
         if end_s - start_s > MAX_DURATION_SECONDS:
-            messagebox.showerror("Fragmento demasiado largo", f"Para controlar la memoria, el fragmento debe durar como máximo {MAX_DURATION_SECONDS:g} segundos.", parent=self)
+            messagebox.showerror(
+                "Fragmento demasiado largo",
+                f"Para controlar la memoria, el fragmento debe durar como máximo {MAX_DURATION_SECONDS:g} segundos.",
+                parent=self,
+            )
             return
 
         fps_out = int(self.fps_var.get())
@@ -435,11 +530,19 @@ class GifExporter(ctk.CTkFrame):
             return
 
         base = os.path.splitext(os.path.basename(self._video_path))[0]
-        # Ahora apunta directamente a la nueva carpeta self.output_dir
-        output = filedialog.asksaveasfilename(title="Guardar GIF", defaultextension=".gif", initialdir=self.output_dir, initialfile=f"{base}_{start_s:g}-{end_s:g}s.gif", filetypes=[("GIF animado", "*.gif")])
-        if not output: return
+        output = filedialog.asksaveasfilename(
+            title="Guardar GIF",
+            defaultextension=".gif",
+            initialdir=self.output_dir,
+            initialfile=f"{base}_{start_s:g}-{end_s:g}s.gif",
+            filetypes=[("GIF animado", "*.gif")],
+        )
+        if not output:
+            return
         if os.path.abspath(output) == os.path.abspath(self._video_path):
-            messagebox.showerror("Destino no válido", "El archivo de salida no puede reemplazar el vídeo original.", parent=self)
+            messagebox.showerror(
+                "Destino no válido", "El archivo de salida no puede reemplazar el vídeo original.", parent=self
+            )
             return
 
         self._cancel.clear()
@@ -463,14 +566,18 @@ class GifExporter(ctk.CTkFrame):
         temp_path = None
         try:
             cap = cv2.VideoCapture(path)
-            if not cap.isOpened(): raise RuntimeError("OpenCV no pudo abrir el vídeo.")
+            if not cap.isOpened():
+                raise RuntimeError("OpenCV no pudo abrir el vídeo.")
             src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
-            if not math.isfinite(src_fps) or src_fps <= 0: src_fps = 30.0
+            if not math.isfinite(src_fps) or src_fps <= 0:
+                src_fps = 30.0
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             start_idx = max(0, int(round(start_s * src_fps)))
             end_idx = max(start_idx + 1, int(round(end_s * src_fps)))
-            if total_frames > 0: end_idx = min(end_idx, total_frames)
-            if end_idx <= start_idx: raise RuntimeError("El intervalo queda fuera de la duración del vídeo.")
+            if total_frames > 0:
+                end_idx = min(end_idx, total_frames)
+            if end_idx <= start_idx:
+                raise RuntimeError("El intervalo queda fuera de la duración del vídeo.")
 
             duration_actual = (end_idx - start_idx) / src_fps
             target_count = min(MAX_OUTPUT_FRAMES, max(1, int(math.ceil(duration_actual * fps_out))))
@@ -478,7 +585,8 @@ class GifExporter(ctk.CTkFrame):
             target_indices = [idx for idx in target_indices if idx < end_idx]
             target_indices = list(dict.fromkeys(target_indices))
             targets = set(target_indices)
-            if not targets: raise RuntimeError("No hay fotogramas en el intervalo seleccionado.")
+            if not targets:
+                raise RuntimeError("No hay fotogramas en el intervalo seleccionado.")
 
             cap.set(cv2.CAP_PROP_POS_FRAMES, start_idx)
             rgb_frames: list[Image.Image] = []
@@ -490,7 +598,8 @@ class GifExporter(ctk.CTkFrame):
                     self._events.put(("cancelled", None))
                     return
                 ok, bgr = cap.read()
-                if not ok or bgr is None: break
+                if not ok or bgr is None:
+                    break
                 if frame_idx in targets:
                     h, w = bgr.shape[:2]
                     scale = min(1.0, max_side / max(w, h))
@@ -509,10 +618,13 @@ class GifExporter(ctk.CTkFrame):
             if self._cancel.is_set():
                 self._events.put(("cancelled", None))
                 return
-            if not rgb_frames: raise RuntimeError("No se pudo extraer ningún fotograma.")
+            if not rgb_frames:
+                raise RuntimeError("No se pudo extraer ningún fotograma.")
 
             sample_count = min(8, len(rgb_frames))
-            sample_positions = sorted({round(i * (len(rgb_frames) - 1) / max(1, sample_count - 1)) for i in range(sample_count)})
+            sample_positions = sorted(
+                {round(i * (len(rgb_frames) - 1) / max(1, sample_count - 1)) for i in range(sample_count)}
+            )
             cell_w, cell_h = 96, 96
             sheet = Image.new("RGB", (cell_w * len(sample_positions), cell_h), (0, 0, 0))
             for column, pos in enumerate(sample_positions):
@@ -530,7 +642,9 @@ class GifExporter(ctk.CTkFrame):
                     return
                 gif_frames.append(frame.quantize(palette=palette, dither=dither_mode))
                 if i % 5 == 0 or i == len(rgb_frames) - 1:
-                    self._events.put(("progress", (0.9 + 0.09 * (i + 1) / len(rgb_frames), f"Optimizando colores… {i + 1}/{len(rgb_frames)}")))
+                    self._events.put(
+                        ("progress", (0.9 + 0.09 * (i + 1) / len(rgb_frames), f"Optimizando colores… {i + 1}/{len(rgb_frames)}"))
+                    )
             del rgb_frames
 
             if self._cancel.is_set():
@@ -541,7 +655,16 @@ class GifExporter(ctk.CTkFrame):
             fd, temp_path = tempfile.mkstemp(prefix=".gif_export_", suffix=".gif", dir=out_dir)
             os.close(fd)
             duration_ms = max(20, int(round(1000 / fps_out)))
-            gif_frames[0].save(temp_path, format="GIF", save_all=True, append_images=gif_frames[1:], duration=duration_ms, loop=0, disposal=2, optimize=True)
+            gif_frames[0].save(
+                temp_path,
+                format="GIF",
+                save_all=True,
+                append_images=gif_frames[1:],
+                duration=duration_ms,
+                loop=0,
+                disposal=2,
+                optimize=True,
+            )
             if self._cancel.is_set():
                 os.remove(temp_path)
                 temp_path = None
@@ -553,14 +676,17 @@ class GifExporter(ctk.CTkFrame):
         except Exception as exc:
             self._events.put(("error", str(exc)))
         finally:
-            if cap is not None: cap.release()
+            if cap is not None:
+                cap.release()
             if temp_path and os.path.exists(temp_path):
-                try: os.remove(temp_path)
-                except OSError: pass
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
 
-    # ---------------------------------------------------------------- eventos / cierre
     def _poll_events(self):
-        if self._closed: return
+        if self._closed:
+            return
         try:
             while True:
                 kind, payload = self._events.get_nowait()
@@ -583,8 +709,10 @@ class GifExporter(ctk.CTkFrame):
                     self.progress_label.configure(text="No se pudo crear el GIF.")
                     self.on_status(" • Error al crear el GIF.")
                     messagebox.showerror("Error al crear GIF", payload, parent=self)
-        except queue.Empty: pass
-        if not self._closed: self.after(100, self._poll_events)
+        except queue.Empty:
+            pass
+        if not self._closed:
+            self.after(100, self._poll_events)
 
     def _finish_ui(self):
         self.export_button.configure(state="normal", text="Crear GIF…")
@@ -594,11 +722,7 @@ class GifExporter(ctk.CTkFrame):
     def close(self):
         self._closed = True
         self._cancel.set()
-        self._thumb_path = None
-        self._latest_hover_frame = None
-        self._hover_event.set()
-        if getattr(self, 'thumb_cap', None):
-            self.thumb_cap.release()
+        self.thumb_cache.close()
         try:
             self.preview_engine.close()
         except Exception:

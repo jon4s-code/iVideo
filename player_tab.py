@@ -11,7 +11,7 @@ import theme as T
 from clip_exporter import exportar_clip_hd
 from downloader import QUALITIES, DescargaCancelada, descargar_video_web
 from player_core import VideoEngine
-from thumbnail_strip import HoverPreview, ThumbnailCache
+from thumbnail_strip import HoverPreview, ThumbnailCache, VideoTimeline
 
 SPEEDS = ["0.25x", "0.5x", "1x", "1.5x", "2x"]
 
@@ -46,7 +46,7 @@ class PlayerTab(ctk.CTkFrame):
         self.mark_b = None
 
         self.engine = VideoEngine()
-        self.thumb_cache = ThumbnailCache(num_slots=120)
+        self.thumb_cache = ThumbnailCache(num_slots=180)
         self._ui_queue = queue.Queue()
         self._last_version = 0
         self._last_idx = -1
@@ -146,14 +146,24 @@ class PlayerTab(ctk.CTkFrame):
         row_ab.pack(fill="x", padx=18, pady=3)
 
         self.btn_mark_a = ctk.CTkButton(
-            row_ab, text="[ A ] Inicio", width=90, fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=self.set_mark_a
+            row_ab, text="[ A ] Inicio", width=80, fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=self.set_mark_a
         )
-        self.btn_mark_a.pack(side="left", expand=True, padx=(0, 4))
+        self.btn_mark_a.pack(side="left", expand=True, fill="x", padx=(0, 3))
 
         self.btn_mark_b = ctk.CTkButton(
-            row_ab, text="[ B ] Fin", width=90, fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=self.set_mark_b
+            row_ab, text="[ B ] Fin", width=80, fg_color=T.SOFT, hover_color=T.SOFT_HOVER, command=self.set_mark_b
         )
-        self.btn_mark_b.pack(side="left", expand=True, padx=(4, 0))
+        self.btn_mark_b.pack(side="left", expand=True, fill="x", padx=(3, 3))
+
+        self.btn_clear_ab = ctk.CTkButton(
+            row_ab,
+            text="✕",
+            width=32,
+            fg_color=T.SOFT,
+            hover_color=T.RED,
+            command=self.clear_marks,
+        )
+        self.btn_clear_ab.pack(side="left", padx=(3, 0))
 
         self.lbl_ab = ctk.CTkLabel(side, text="A: --  |  B: --", text_color=T.TEXT_DIM)
         self.lbl_ab.pack(pady=2)
@@ -194,7 +204,7 @@ class PlayerTab(ctk.CTkFrame):
             justify="left",
             anchor="w",
             text_color=T.MUTED,
-            text="Espacio  reproducir/pausa\n← →  ±1 frame\nShift + ← →  ±salto s\nHome / End  inicio / final\nS  capturar frame\nClic en vídeo  reproducir/pausa",
+            text="Espacio  reproducir/pausa\n← →  ±1 frame\nShift + ← →  ±salto s\nHome / End  inicio / final\nS  capturar frame\nArrastra A / B en la barra para ajustar",
         ).pack(padx=18, pady=(0, 14), fill="x")
 
         # Contenedor derecho (reproductor)
@@ -220,21 +230,17 @@ class PlayerTab(ctk.CTkFrame):
         bar.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 20))
         bar.grid_columnconfigure(0, weight=1)
 
-        self.slider = ctk.CTkSlider(
+        self.slider = VideoTimeline(
             bar,
-            from_=0,
-            to=1,
-            progress_color="#A855F7",
-            button_color="#C084FC",
-            button_hover_color="#E9D5FF",
-            command=self._on_slider,
+            on_seek=self._on_slider,
+            on_drag_start=self._slider_press,
+            on_drag_end=self._slider_release,
+            on_range_change=self._on_timeline_range_change,
+            height=34,
         )
-        self.slider.grid(row=0, column=0, sticky="ew", padx=20, pady=(14, 6))
-        self.slider.set(0)
-        self.slider.bind("<ButtonPress-1>", self._slider_press)
-        self.slider.bind("<ButtonRelease-1>", self._slider_release)
+        self.slider.grid(row=0, column=0, sticky="ew", padx=16, pady=(10, 4))
 
-        # Vista previa flotante anclada a self.main_area con coordenadas relativas inmunes a DPI
+        # Vista previa flotante estilo YouTube anclada a self.main_area
         self.hover_preview = HoverPreview(self.main_area, self.slider, self.thumb_cache)
         self.slider.bind(
             "<Motion>",
@@ -348,7 +354,7 @@ class PlayerTab(ctk.CTkFrame):
     def _update_labels(self, idx):
         e = self.engine
         if not self._dragging:
-            self.slider.set(idx)
+            self.slider.set_frame(idx)
         tot = e.total_frames / e.fps if e.fps > 0 else 0
         self.lbl_time.configure(text=f"{T.fmt_time(idx / e.fps)} / {T.fmt_time(tot)}")
         self.lbl_frame.configure(text=f"Frame {idx} / {e.total_frames - 1}")
@@ -387,6 +393,11 @@ class PlayerTab(ctk.CTkFrame):
         if self._resume_after_drag:
             self.engine.play()
 
+    def _on_timeline_range_change(self, mark_a, mark_b):
+        self.mark_a = mark_a
+        self.mark_b = mark_b
+        self._update_ab_ui(sync_timeline=False)
+
     def cargar_local(self):
         project_dir = os.path.dirname(os.path.abspath(__file__))
         vid_dir = os.path.join(project_dir, "videos")
@@ -407,15 +418,13 @@ class PlayerTab(ctk.CTkFrame):
             self.on_status(f" • {e}")
             return
         e = self.engine
-        self.thumb_cache.load_video(path, e.total_frames)
+        self.thumb_cache.load_video(path, e.total_frames, e.fps)
 
-        # Reiniciar marcas A y B al cargar un vídeo nuevo
+        self.slider.configure_video(e.total_frames, e.fps)
         self.mark_a = None
         self.mark_b = None
-        self._update_ab_ui()
+        self._update_ab_ui(sync_timeline=False)
 
-        self.slider.configure(to=max(1, e.total_frames - 1), number_of_steps=max(1, e.total_frames - 1))
-        self.slider.set(0)
         self._last_version, self._last_idx = 0, -1
         self.canvas.itemconfigure(self._placeholder, state="hidden")
         self.btn_cap.configure(state="normal")
@@ -570,20 +579,36 @@ class PlayerTab(ctk.CTkFrame):
         if not self.engine.loaded:
             return
         self.mark_a = self.engine.current_index / self.engine.fps
+        if self.mark_b is not None and self.mark_b <= self.mark_a:
+            self.mark_b = None
         self._update_ab_ui()
 
     def set_mark_b(self):
         if not self.engine.loaded:
             return
         self.mark_b = self.engine.current_index / self.engine.fps
+        if self.mark_a is not None and self.mark_a >= self.mark_b:
+            self.mark_a = None
         self._update_ab_ui()
 
-    def _update_ab_ui(self):
+    def clear_marks(self):
+        self.mark_a = None
+        self.mark_b = None
+        self._update_ab_ui()
+
+    def _update_ab_ui(self, sync_timeline: bool = True):
         ta = T.fmt_time(self.mark_a) if self.mark_a is not None else "--"
         tb = T.fmt_time(self.mark_b) if self.mark_b is not None else "--"
-        self.lbl_ab.configure(text=f"A: {ta}  |  B: {tb}")
-
         valid = self.mark_a is not None and self.mark_b is not None and self.mark_b > self.mark_a
+        dur_txt = f"  ({self.mark_b - self.mark_a:.2f}s)" if valid else ""
+        self.lbl_ab.configure(
+            text=f"A: {ta}  |  B: {tb}{dur_txt}",
+            text_color="#34D399" if valid else T.TEXT_DIM,
+        )
+
+        if sync_timeline:
+            self.slider.set_range_seconds(self.mark_a, self.mark_b)
+
         state = "normal" if valid else "disabled"
         self.btn_send_clip.configure(state=state)
         self.btn_export_hd.configure(state=state)
@@ -593,7 +618,7 @@ class PlayerTab(ctk.CTkFrame):
             return
         self.engine.pause()
         self.btn_export_hd.configure(state="disabled", text="Exportando HD…")
-        self.on_status(" • Recortando fragmento en HD…")
+        self.on_status(" • Recortando fragmento en HD con audio…")
 
         video_path = self.engine.path
         a, b = self.mark_a, self.mark_b
