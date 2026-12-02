@@ -1,0 +1,6 @@
+customtkinter>=5.2
+opencv-python>=4.8
+pillow>=10.0
+numpy>=1.24
+yt-dlp>=2024.1.1
+# Además necesitas FFmpeg instalado y en el PATH (winget install ffmpeg)

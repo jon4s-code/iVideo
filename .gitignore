@@ -1,0 +1,20 @@
+# Entorno virtual y caché de Python
+venv/
+__pycache__/
+*.py[cod]
+
+# Carpetas multimedia y herramientas binarias
+videos/
+gifs/
+wallpapers/
+wallpapers_ai/
+downloads/
+tools/
+
+# Binarios pesados y respaldos locales
+*.zip
+*.exe
+*.dll
+*.bin
+*.backup*
+*copy.py
